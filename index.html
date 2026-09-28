@@ -827,19 +827,21 @@
 
         // neededStartDateStr까지의 거래완료 데이터가 이미 로딩되어 있는지 확인하고,
         // 부족하면 그 구간만 서버에 추가로 요청해서 masterData에 병합함.
+        // 반환값: 필요한 범위가 (이미 있었거나 방금 받아와서) 모두 준비되면 true, 서버 요청이 실패하면 false.
+        // 실패했을 때는 "로딩 완료"로 기록하지 않아서, 다음에 같은 범위를 요청하면 다시 시도됨.
         async function ensureCompletedDataUntil(neededStartDateStr) {
-            if (!neededStartDateStr) return;
-            if (loadedCompletedRangeStart && neededStartDateStr >= loadedCompletedRangeStart) return; // 이미 커버됨
+            if (!neededStartDateStr) return true;
+            if (loadedCompletedRangeStart && neededStartDateStr >= loadedCompletedRangeStart) return true; // 이미 커버됨
             const rangeEnd = loadedCompletedRangeStart || formatLocalDate(new Date(CURRENT_SYSTEM_DATE));
             const res = await apiPost("getCompletedRange", { startDate: neededStartDateStr, endDate: rangeEnd });
-            if (res && Array.isArray(res.items)) {
-                res.items.forEach(fetched => {
-                    const idx = masterData.findIndex(m => m.code === fetched.code);
-                    if (idx === -1) masterData.push(fetched);
-                    else masterData[idx] = fetched;
-                });
-            }
+            if (!res || res.error || !Array.isArray(res.items)) return false;
+            res.items.forEach(fetched => {
+                const idx = masterData.findIndex(m => m.code === fetched.code);
+                if (idx === -1) masterData.push(fetched);
+                else masterData[idx] = fetched;
+            });
             loadedCompletedRangeStart = neededStartDateStr;
+            return true;
         }
         // 계정 목록(이름-비밀번호)은 더 이상 로그인 시 통째로 내려받지 않음.
         // 로그인은 서버에서 검증하고, 이 객체는 "사용자 관리" 페이지를 열 때만 그때그때 채워짐.
@@ -1213,7 +1215,7 @@
             try {
                 await bootstrapData();
                 pruneExpiredUnprocessed();
-                await pruneExpiredCompletedEstimates();
+                pruneExpiredCompletedEstimates(); // 서버 처리라 화면 표시를 기다리게 하지 않고 백그라운드로 실행 (내부에서 오류를 스스로 처리함)
             } catch (err) {
                 console.error("초기 데이터 정리 중 오류(화면은 계속 진행합니다):", err);
             }
@@ -1347,22 +1349,38 @@
         }
 
         // 거래완료 건의 견적서 파일 보관 기간: 납품일자 기준 7개월. 상담 내역(행)은 유지하고, 첨부된 견적서 파일만 삭제.
+        // (거래완료 건은 기본적으로 최근 6개월치만 로딩되므로, 7개월이 지난 건은 이 화면의 데이터에 없음.
+        //  그래서 삭제 대상 판정과 처리를 서버(Apps Script)에서 직접 하도록 함. 브라우저당 하루 한 번만 요청하며,
+        //  화면 로딩을 지연시키지 않도록 백그라운드로 실행됨.)
+        const ESTIMATE_PRUNE_KEY = "shopdanawa_estimate_prune_last_v1";
+
         async function pruneExpiredCompletedEstimates() {
-            const cutoff = new Date(CURRENT_SYSTEM_DATE);
-            cutoff.setMonth(cutoff.getMonth() - 7);
+            try {
+                const todayStr = formatLocalDate(new Date(CURRENT_SYSTEM_DATE));
+                try { if (localStorage.getItem(ESTIMATE_PRUNE_KEY) === todayStr) return; } catch (e) {}
 
-            const targets = masterData.filter(item =>
-                item.status === "거래완료" && item.deliveryDate && item.estimateImg && new Date(item.deliveryDate) < cutoff
-            );
-            if (targets.length === 0) return;
+                const cutoff = new Date(CURRENT_SYSTEM_DATE);
+                cutoff.setMonth(cutoff.getMonth() - 7);
+                const cutoffStr = formatLocalDate(cutoff);
 
-            for (const item of targets) {
-                item.estimateImg = "";
-                // upsertRow에 estimateImg: "" 만 보내면, 서버가 이전 첨부 파일들을 자동으로 드라이브 휴지통에 보냄
-                await apiPost("upsertRow", { item: { code: item.code, estimateImg: "" } });
+                const res = await apiPost("pruneExpiredEstimates", { cutoffDate: cutoffStr });
+                if (!res || res.error) return; // 실패하면 오늘 기록을 남기지 않아 다음 접속 때 다시 시도됨
+
+                if (res.clearedCount > 0) {
+                    // 혹시 화면 데이터에 남아있는 해당 건이 있다면 함께 비움
+                    masterData.forEach(item => {
+                        if (item.status === "거래완료" && item.deliveryDate && item.deliveryDate < cutoffStr && item.estimateImg) item.estimateImg = "";
+                    });
+                    saveToStorage();
+                    logActivity("자동 삭제", `납품일자 7개월 경과로 거래완료 건 ${res.clearedCount}건의 견적서 파일 자동 삭제(상담 내역은 유지)`);
+                }
+                // 한 번에 처리하는 개수에 상한이 있어서, 아직 남은 건이 있으면 오늘 기록을 남기지 않고 다음 접속 때 이어서 처리함
+                if (!res.remaining) {
+                    try { localStorage.setItem(ESTIMATE_PRUNE_KEY, todayStr); } catch (e) {}
+                }
+            } catch (err) {
+                console.error("견적서 자동 삭제 처리 중 오류(무시하고 계속 진행합니다):", err);
             }
-            saveToStorage();
-            logActivity("자동 삭제", `납품일자 7개월 경과로 거래완료 건 ${targets.length}건의 견적서 파일 자동 삭제(상담 내역은 유지)`);
         }
 
         function calculateWorkflowStats() {
@@ -1647,7 +1665,8 @@
             const candidates = [fSdate, fDelivSdate].filter(Boolean);
             if (candidates.length > 0) {
                 const earliest = candidates.reduce((a, b) => (a < b ? a : b));
-                await ensureCompletedDataUntil(earliest);
+                const ok = await ensureCompletedDataUntil(earliest);
+                if (!ok) alert("선택하신 기간의 이전 거래완료 내역을 서버에서 불러오지 못했습니다.\n현재 불러온 범위까지만 표시됩니다. 잠시 후 조회기간을 다시 선택해 주세요.");
             }
             renderCompletedTable();
         }
@@ -1758,15 +1777,25 @@
             const thisYear = CURRENT_SYSTEM_DATE.getFullYear();
 
             // 최근 2개년(작년 1월 1일 ~ 오늘) 원본 데이터 확보 (12개월 표, 최근 2개년 차트에 필요)
-            await ensureCompletedDataUntil(`${thisYear - 1}-01-01`);
+            const recentOk = await ensureCompletedDataUntil(`${thisYear - 1}-01-01`);
 
             // 오래된 4개년 요약은 연도가 바뀌지 않는 한 값이 변하지 않으므로, 세션 동안 한 번만 받아오면 충분함
+            // (요청이 실패하면 빈 값을 캐시하지 않아서, 통계자료를 다시 열 때 재시도됨)
+            let oldOk = true;
             if (!cachedOldYearsSummary || cachedOldYearsSummary.fetchedForYear !== thisYear) {
                 const res = await apiPost("getYearlySummary", {});
-                cachedOldYearsSummary = { fetchedForYear: thisYear, years: (res && Array.isArray(res.years)) ? res.years : [] };
+                if (res && !res.error && Array.isArray(res.years)) {
+                    cachedOldYearsSummary = { fetchedForYear: thisYear, years: res.years };
+                } else {
+                    oldOk = false;
+                }
             }
 
-            renderStatsPage(cachedOldYearsSummary.years);
+            if (!recentOk || !oldOk) {
+                alert("통계 데이터 일부를 서버에서 불러오지 못했습니다.\n화면의 통계에 일부 기간이 빠져 있을 수 있으니, 잠시 후 통계자료 페이지를 다시 열어 주세요.");
+            }
+
+            renderStatsPage(cachedOldYearsSummary ? cachedOldYearsSummary.years : []);
         }
 
         function renderStatsPage(oldYearsSummary) {
