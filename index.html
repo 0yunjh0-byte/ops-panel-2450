@@ -1774,28 +1774,33 @@
         // 통계자료 페이지 진입 시 호출됨: 최근 2개년치 원본 데이터를 필요하면 추가로 불러오고,
         // 오래된 4개년치는 서버에 미리 계산되어 있는 요약값을 가져와 화면을 그림.
         async function loadStatsPageData() {
-            const thisYear = CURRENT_SYSTEM_DATE.getFullYear();
+            setSyncIndicator(true);
+            try {
+                const thisYear = CURRENT_SYSTEM_DATE.getFullYear();
 
-            // 최근 2개년(작년 1월 1일 ~ 오늘) 원본 데이터 확보 (12개월 표, 최근 2개년 차트에 필요)
-            const recentOk = await ensureCompletedDataUntil(`${thisYear - 1}-01-01`);
+                // 최근 2개년(작년 1월 1일 ~ 오늘) 원본 데이터 확보 (12개월 표, 최근 2개년 차트에 필요)
+                const recentOk = await ensureCompletedDataUntil(`${thisYear - 1}-01-01`);
 
-            // 오래된 4개년 요약은 연도가 바뀌지 않는 한 값이 변하지 않으므로, 세션 동안 한 번만 받아오면 충분함
-            // (요청이 실패하면 빈 값을 캐시하지 않아서, 통계자료를 다시 열 때 재시도됨)
-            let oldOk = true;
-            if (!cachedOldYearsSummary || cachedOldYearsSummary.fetchedForYear !== thisYear) {
-                const res = await apiPost("getYearlySummary", {});
-                if (res && !res.error && Array.isArray(res.years)) {
-                    cachedOldYearsSummary = { fetchedForYear: thisYear, years: res.years };
-                } else {
-                    oldOk = false;
+                // 오래된 4개년 요약은 연도가 바뀌지 않는 한 값이 변하지 않으므로, 세션 동안 한 번만 받아오면 충분함
+                // (요청이 실패하면 빈 값을 캐시하지 않아서, 통계자료를 다시 열 때 재시도됨)
+                let oldOk = true;
+                if (!cachedOldYearsSummary || cachedOldYearsSummary.fetchedForYear !== thisYear) {
+                    const res = await apiPost("getYearlySummary", {});
+                    if (res && !res.error && Array.isArray(res.years)) {
+                        cachedOldYearsSummary = { fetchedForYear: thisYear, years: res.years };
+                    } else {
+                        oldOk = false;
+                    }
                 }
-            }
 
-            if (!recentOk || !oldOk) {
-                alert("통계 데이터 일부를 서버에서 불러오지 못했습니다.\n화면의 통계에 일부 기간이 빠져 있을 수 있으니, 잠시 후 통계자료 페이지를 다시 열어 주세요.");
-            }
+                if (!recentOk || !oldOk) {
+                    alert("통계 데이터 일부를 서버에서 불러오지 못했습니다.\n화면의 통계에 일부 기간이 빠져 있을 수 있으니, 잠시 후 통계자료 페이지를 다시 열어 주세요.");
+                }
 
-            renderStatsPage(cachedOldYearsSummary ? cachedOldYearsSummary.years : []);
+                renderStatsPage(cachedOldYearsSummary ? cachedOldYearsSummary.years : []);
+            } finally {
+                setSyncIndicator(false);
+            }
         }
 
         function renderStatsPage(oldYearsSummary) {
